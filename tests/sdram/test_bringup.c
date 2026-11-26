@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "board_sdram.h"
+#include "hwtest_memory.h"
 #include "debug_log.h"
 #include <assert.h>
 #include <stdio.h>
@@ -424,11 +425,50 @@ static void test_full_capacity_diagnostic(void)
   puts("PASS DIAG2 full 32MiB: 16/32-bit patterns, unique addresses, retention at both profiles; initial failure preserved");
 }
 
+static void test_quick_memory(void)
+{
+  BoardSDRAM_Report r={0};
+  size_t total=BOARD_SDRAM_SIZE_BYTES, frames=1536000u;
+  uint16_t *allocation=malloc(total+4u); assert(allocation);
+  uint16_t *m=allocation+1u; allocation[0]=0x1234u; allocation[total/2u+1u]=0x5678u;
+  reset_hal();
+  assert(HWTestMemory_Quick(m,total,frames,&r)==BOARD_SDRAM_OK);
+  assert(r.tested_bytes==frames && strcmp(r.phase,"quick-pass")==0 && delay_ms==0u);
+  assert(allocation[0]==0x1234u && allocation[total/2u+1u]==0x5678u);
+  assert(HWTestMemory_Quick(NULL,total,frames,&r)==BOARD_SDRAM_INVALID_BUFFER);
+  assert(HWTestMemory_Quick(m,total,frames,NULL)==BOARD_SDRAM_INVALID_BUFFER);
+  assert(HWTestMemory_Quick((void *)((char *)m+1),total,frames,&r)==BOARD_SDRAM_INVALID_BUFFER);
+  const size_t invalid[][2]={{0u,64u},{63u,64u},{100u,64u},{67108864u,64u},{total,63u},{total,65u},{64u,128u}};
+  for(unsigned i=0u;i<sizeof invalid/sizeof invalid[0];++i)
+    assert(HWTestMemory_Quick(m,invalid[i][0],invalid[i][1],&r)==BOARD_SDRAM_INVALID_BUFFER && r.tested_bytes==0u);
+  const char *phases[]={"quick-data","quick-byte","quick-address","quick-frame"};
+  for(unsigned i=0u;i<4u;++i) {
+    reset_hal(); fault_memory=m+(i==2u?1u:0u); fault_at=i==1u?1:0;
+    fault_phase=phases[i]; forced_value=0xFFFFu;
+    assert(HWTestMemory_Quick(m,total,frames,&r)==BOARD_SDRAM_MEMORY_MISMATCH);
+    assert(strcmp(r.phase,phases[i])==0 && r.tested_bytes==0u && r.expected!=r.actual);
+    assert(r.failed_address==(uintptr_t)fault_memory);
+  }
+  free(allocation); reset_hal();
+  long page=sysconf(_SC_PAGESIZE); int fd=memfd_create("quick-alias",0);
+  assert(page>=4096 && fd>=0 && ftruncate(fd,page)==0);
+  void *alias=mmap(NULL,(size_t)page*2u,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+  assert(alias!=MAP_FAILED);
+  assert(mmap(alias,(size_t)page,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,fd,0)==alias);
+  void *second=(char *)alias+page;
+  assert(mmap(second,(size_t)page,PROT_READ|PROT_WRITE,MAP_SHARED|MAP_FIXED,fd,0)==second);
+  assert(HWTestMemory_Quick(alias,(size_t)page*2u,64u,&r)==BOARD_SDRAM_MEMORY_MISMATCH);
+  assert(strcmp(r.phase,"quick-address")==0 && r.tested_bytes==0u);
+  munmap(alias,(size_t)page*2u); close(fd);
+  puts("PASS quick memory: real 32MiB address span + 1536000B dual-frame patterns, guards, no delay, invalid buffers, every stage injected, physical address alias modeled");
+}
+
 int main(void)
 {
   test_logger();
   test_initialization();
   test_memory();
+  test_quick_memory();
   test_byte_failures();
   test_diagnostic();
   test_diagnostic_failures();

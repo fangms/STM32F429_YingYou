@@ -8,9 +8,16 @@
 static SSD2828_Status CheckedWrite(SSD2828_Video *v, uint8_t reg, uint16_t expected)
 {
   uint16_t actual = 0u;
+  v->register_mismatch = false;
   SSD2828_Status status = SSD2828_WriteRegister(v->bus, reg, expected);
   if (status == SSD2828_OK) status = SSD2828_ReadRegister(v->bus, reg, &actual);
-  if (status == SSD2828_OK && actual != expected) return SSD2828_REGISTER_MISMATCH;
+  if (status == SSD2828_OK && actual != expected) {
+    v->register_mismatch = true;
+    v->failed_register = reg;
+    v->expected = expected;
+    v->actual = actual;
+    return SSD2828_REGISTER_MISMATCH;
+  }
   return status;
 }
 

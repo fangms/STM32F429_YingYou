@@ -1,0 +1,31 @@
+{
+  "version": "APP V0.11",
+  "HEX": "H863_APP_V0.11_Release_20261125_1735.hex",
+  "binary_bytes": 655984,
+  "RAM_bytes": 64168,
+  "range": [
+    "0x8000000",
+    "0x80a026f"
+  ],
+  "HEX_BIN_match": true,
+  "alignment_holes_zero": 4,
+  "vector_ok": true,
+  "APP_only": true,
+  "voice_strong_IRQ_linked": true,
+  "external_settings_linked": true,
+  "internal_Flash_erase_program_unlinked": true,
+  "zero_build_warnings": true,
+  "compiled_units": 63,
+  "regression_groups": 12,
+  "PASS_lines": 97,
+  "supplement_PASS_lines": 19,
+  "visual_fix_PASS_lines": 29,
+  "partition_count": 12,
+  "partition_CRC": "2F54D4C7",
+  "hardware_validated": false,
+  "sha256": {
+    "H863_APP_V0.11_Release_20261125_1735.hex": "7b25081c629eb8acd579b6e0fec75666273a3645c20713152f1ff92da1de7ea1",
+    "H863_APP_V0.11_Release_20261125_1735.bin": "0ec69ebf889609a57751e6d73693e0e34e1a8aa1f7b3d509f2ea7aaf10864b53",
+    "H863_APP_V0.11_Release_20261125_1735.elf": "0022923f81208ca520de05d415de3bbae0a6449ebc089f8c86d505bf401164e2"
+  }
+}

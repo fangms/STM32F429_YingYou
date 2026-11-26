@@ -9,6 +9,9 @@ typedef struct {
   uint16_t last_isr;
   uint8_t last_command;
   bool ready;
+  bool register_mismatch;
+  uint8_t failed_register;
+  uint16_t expected, actual;
 } SSD2828_Video;
 
 /* Fixed candidate for this board: 24MHz crystal, 400x960 RGB565, 2 lanes. */

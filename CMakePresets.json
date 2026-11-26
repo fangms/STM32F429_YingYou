@@ -6,33 +6,70 @@
             "hidden": true,
             "generator": "Ninja",
             "binaryDir": "${sourceDir}/build/${presetName}",
-		    "toolchainFile": "${sourceDir}/cmake/gcc-arm-none-eabi.cmake",
+            "toolchainFile": "${sourceDir}/cmake/gcc-arm-none-eabi.cmake",
+            "cacheVariables": {}
+        },
+        {
+            "name": "HWTEST-Debug",
+            "inherits": "default",
             "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "H863_FIRMWARE_TYPE": "HWTEST"
             }
         },
         {
-            "name": "Debug",
+            "name": "HWTEST-Release",
             "inherits": "default",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Debug"
+                "CMAKE_BUILD_TYPE": "Release",
+                "H863_FIRMWARE_TYPE": "HWTEST"
             }
         },
         {
-            "name": "Release",
+            "name": "APP-Debug",
             "inherits": "default",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Release"
+                "CMAKE_BUILD_TYPE": "Debug",
+                "H863_FIRMWARE_TYPE": "APP"
+            }
+        },
+        {
+            "name": "APP-Release",
+            "inherits": "default",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "H863_FIRMWARE_TYPE": "APP"
             }
         }
     ],
     "buildPresets": [
         {
-            "name": "Debug",
-            "configurePreset": "Debug"
+            "name": "HWTEST-Debug",
+            "configurePreset": "HWTEST-Debug",
+            "targets": [
+                "H863_HWTEST"
+            ]
         },
         {
-            "name": "Release",
-            "configurePreset": "Release"
+            "name": "HWTEST-Release",
+            "configurePreset": "HWTEST-Release",
+            "targets": [
+                "H863_HWTEST"
+            ]
+        },
+        {
+            "name": "APP-Debug",
+            "configurePreset": "APP-Debug",
+            "targets": [
+                "H863_APP"
+            ]
+        },
+        {
+            "name": "APP-Release",
+            "configurePreset": "APP-Release",
+            "targets": [
+                "H863_APP"
+            ]
         }
     ]
 }

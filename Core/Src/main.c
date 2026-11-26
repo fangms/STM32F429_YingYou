@@ -21,14 +21,16 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "board_sdram.h"
 #include "debug_log.h"
 #include "firmware_version.h"
 #include "display_config.h"
-#include "board_ssd2828.h"
-#include "board_display_diag.h"
-#include "board_test.h"
-  /* USER CODE END Includes */
+#if defined(H863_APP)
+#include "product_app.h"
+#include "product_voice.h"
+#else
+#include "hwtest_app.h"
+#endif
+/* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
@@ -37,10 +39,8 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define SCREEN_FRAME0 ((volatile uint16_t *)BOARD_SDRAM_BASE_ADDRESS)
-#define SCREEN_FRAME1 ((volatile uint16_t *)(BOARD_SDRAM_BASE_ADDRESS + DISPLAY_TEST_FRAME_BYTES))
-_Static_assert(2u * DISPLAY_TEST_FRAME_BYTES <= BOARD_SDRAM_SIZE_BYTES, "Two test frames must fit SDRAM");
-  /* USER CODE END PD */
+
+/* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
@@ -60,23 +60,18 @@ UART_HandleTypeDef huart7;
 UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
 UART_HandleTypeDef huart3;
+DMA_HandleTypeDef hdma_usart1_rx;
 
 SDRAM_HandleTypeDef hsdram1;
 
 /* USER CODE BEGIN PV */
-static BoardSDRAM_Report sdram_report;
-static SSD2828_ProbeReport bridge_report;
-static SSD2828_Status bridge_status = SSD2828_INVALID_ARGUMENT;
-static BoardSSD2828_DisplayReport panel_report;
-static SSD2828_Status panel_status = SSD2828_INVALID_ARGUMENT;
-static BoardDisplayDiag display_diag;
-static BoardTest board_test;
-static bool ltdc_scan_active, screen_active;
-  /* USER CODE END PV */
+
+/* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_UART5_Init(void);
 static void MX_FMC_Init(void);
 static void MX_ADC1_Init(void);
@@ -99,6 +94,7 @@ static void MX_USART2_UART_Init(void);
    Observe the MCU pad in wide interior regions, not CDSR internal status.
    Run ONLY before the bridge video path is enabled. This is logic-level
    evidence at PF10, not a measurement at the bridge or of setup/hold time. */
+#if defined(H863_HWTEST)
 static unsigned DisplayDE_Region(uint32_t position)
 {
   uint32_t x = (position & LTDC_CPSR_CXPOS) >> LTDC_CPSR_CXPOS_Pos;
@@ -151,6 +147,7 @@ static void DisplayDE_LogPad(const char *phase)
                        physical, (unsigned long)polls);
 }
 
+#endif
 /* USER CODE END 0 */
 
 /**
@@ -161,6 +158,18 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
+#if defined(H863_APP)
+  /* Pin101/PD13: drive LOW before HAL/clock/peripheral startup. The reset
+     high-impedance interval before main is determined by board resistors. */
+  __HAL_RCC_GPIOD_CLK_ENABLE();
+  HAL_GPIO_WritePin(PMU_EN4_GPIO_Port, PMU_EN4_Pin, GPIO_PIN_RESET);
+  GPIO_InitTypeDef boot_backlight = {0};
+  boot_backlight.Pin = PMU_EN4_Pin;
+  boot_backlight.Mode = GPIO_MODE_OUTPUT_PP;
+  boot_backlight.Pull = GPIO_NOPULL;
+  boot_backlight.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(PMU_EN4_GPIO_Port, &boot_backlight);
+#endif
 
   /* USER CODE END 1 */
 
@@ -182,6 +191,7 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_UART5_Init();
   MX_FMC_Init();
   MX_ADC1_Init();
@@ -192,43 +202,11 @@ int main(void)
   MX_SPI2_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
-  BoardTest_Init(&board_test, HAL_GetTick());
-  bridge_status = BoardSSD2828_Probe(&bridge_report);
-  if (bridge_status == SSD2828_OK)
-  {
-    DebugLog_SetStage("ltdc-start");
-    MX_LTDC_Init();
-    ltdc_scan_active = true;
-    (void)DebugLog_Write("[LTDC] scan=ON PCLK=27100000Hz totals=450x1004 RGB565\r\n");
-    if (BoardDisplayDiag_Prepare(&display_diag, &hltdc, SCREEN_FRAME0, DISPLAY_TEST_FRAME_BYTES))
-    {
-      bridge_status = BoardSSD2828_CollectPanelEvidence(&bridge_report);
-      panel_status = bridge_status;
-      if (bridge_status == SSD2828_OK)
-        panel_status = BoardSSD2828_StartPanel(true, &panel_report);
-      BoardTest_SetStartup(&board_test, true, bridge_status == SSD2828_OK,
-                           bridge_report.id_count != 0u ? bridge_report.id[0] : 0u,
-                           panel_status == SSD2828_OK);
-      if (panel_status == SSD2828_OK)
-        screen_active = BoardTest_AttachDisplay(&board_test, &hltdc,
-                                                SCREEN_FRAME0, SCREEN_FRAME1, DISPLAY_TEST_FRAME_BYTES);
-    }
-    if (!screen_active)
-    {
-      BoardSSD2828_Shutdown();
-      __HAL_LTDC_DISABLE(&hltdc);
-      ltdc_scan_active = false;
-    }
-  }
-  else
-  {
-    (void)DebugLog_Printf("[LTDC] scan=OFF bridge-status=%u phase=%s\r\n",
-                         (unsigned)bridge_status, bridge_report.phase);
-  }
-  BoardTest_SetStartup(&board_test, true, bridge_status == SSD2828_OK,
-                       bridge_report.id_count != 0u ? bridge_report.id[0] : 0u,
-                       panel_status == SSD2828_OK);
-  DebugLog_SetStage(screen_active ? "board-key-buzzer-test" : "display-failed-key-test");
+#if defined(H863_APP)
+  ProductApp_Init(MX_LTDC_Init);
+#else
+  HWTestApp_Init(MX_LTDC_Init);
+#endif
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -239,12 +217,11 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     HAL_Delay(5u);
-    BoardTest_Update(&board_test, HAL_GetTick());
-    if (screen_active && !board_test.attached)
-    {
-      BoardSSD2828_Shutdown();
-      screen_active = ltdc_scan_active = false;
-    }
+#if defined(H863_APP)
+    ProductApp_Update();
+#else
+    HWTestApp_Update();
+#endif
   }
   /* USER CODE END 3 */
 }
@@ -474,11 +451,15 @@ static void MX_LTDC_Init(void)
   /* Keep generated/IOC content intact until the user selects DE Active Low
      in CubeMX. Sync both the HAL cache and the actual non-shadow GCR bit.
      Bridge VEN is still 0 here, so changing DE cannot interrupt video. */
-  DisplayDE_LogPad("generated");
+#if defined(H863_HWTEST)
+  if (HWTestApp_DeepStartup()) DisplayDE_LogPad("generated");
+#endif
   hltdc.Init.DEPolarity = LTDC_DEPOLARITY_AL;
   CLEAR_BIT(hltdc.Instance->GCR, LTDC_GCR_DEPOL);
   __DSB();
-  DisplayDE_LogPad("ssd2828");
+#if defined(H863_HWTEST)
+  if (HWTestApp_DeepStartup()) DisplayDE_LogPad("ssd2828");
+#endif
   /* USER CODE END LTDC_Init 2 */
 
 }
@@ -551,7 +532,11 @@ static void MX_UART5_Init(void)
   /* USER CODE BEGIN UART5_Init 2 */
   DebugLog_Init(&huart5);
   DebugLog_SetStage("uart5-ready");
-  (void)DebugLog_Write("\r\n[BOOT] H863 " H863_FIRMWARE_VERSION ": CW90 960x400 KEY/BEEP test; DE active-HIGH (DEPOL=0) + pad check; PD6 open-drain; boot panel-read + bridge/panel restart; FIXED " H863_DISPLAY_FIXED_LABEL "; GC9503 BOE3.99\r\n");
+#if defined(H863_APP)
+  (void)DebugLog_Write("\r\n[BOOT] H863 " H863_FIRMWARE_VERSION " TYPE=APP; bilingual on-demand circulation; CW90; LoRa icon only; pressure calibration required; DE active-HIGH; PD6 open-drain; FIXED " H863_DISPLAY_FIXED_LABEL "\r\n");
+#else
+  (void)DebugLog_Write("\r\n[BOOT] H863 " H863_FIRMWARE_VERSION ": HWTEST ONLY; Chinese 1+4 CW90; QUICK default / hold SET for FULL; DE active-HIGH (DEPOL=0); PD6 open-drain; FIXED " H863_DISPLAY_FIXED_LABEL "; GC9503 BOE3.99\r\n");
+#endif
   (void)DebugLog_Printf("[CLOCK] SYSCLK=%lu HCLK=%lu PCLK1=%lu PCLK2=%lu Hz\r\n",
                        (unsigned long)HAL_RCC_GetSysClockFreq(),
                        (unsigned long)HAL_RCC_GetHCLKFreq(),
@@ -661,6 +646,9 @@ static void MX_USART2_UART_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN USART2_Init 2 */
+#if defined(H863_APP)
+  AppVoice_Init();
+#endif
 
   /* USER CODE END USART2_Init 2 */
 
@@ -696,6 +684,22 @@ static void MX_USART3_UART_Init(void)
   /* USER CODE BEGIN USART3_Init 2 */
 
   /* USER CODE END USART3_Init 2 */
+
+}
+
+/**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA2_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA2_Stream2_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA2_Stream2_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(DMA2_Stream2_IRQn);
 
 }
 
@@ -743,38 +747,7 @@ static void MX_FMC_Init(void)
   }
 
   /* USER CODE BEGIN FMC_Init 2 */
-  (void)DebugLog_Printf("[MCU] IDCODE=0x%08lX\r\n", (unsigned long)DBGMCU->IDCODE);
-  (void)DebugLog_Printf("[FMC][REG] SDCR1=0x%08lX SDTR1=0x%08lX\r\n",
-                       (unsigned long)hsdram1.Instance->SDCR[0],
-                       (unsigned long)hsdram1.Instance->SDTR[0]);
-  (void)DebugLog_Printf("[GPIOE] MODER=0x%08lX AFRL=0x%08lX PUPDR=0x%08lX OSPEEDR=0x%08lX\r\n",
-                       (unsigned long)GPIOE->MODER, (unsigned long)GPIOE->AFR[0],
-                       (unsigned long)GPIOE->PUPDR, (unsigned long)GPIOE->OSPEEDR);
-  BoardSDRAM_Status sdram_status = BoardSDRAM_Initialize(&hsdram1, &sdram_report);
-  if (sdram_status == BOARD_SDRAM_OK)
-  {
-    sdram_status = BoardSDRAM_TestMemory((volatile uint16_t *)BOARD_SDRAM_BASE_ADDRESS,
-                                        BOARD_SDRAM_SIZE_BYTES, &sdram_report);
-  }
-  if (sdram_status != BOARD_SDRAM_OK)
-  {
-    (void)DebugLog_Printf("[FAIL] SDRAM status=%u phase=%s HAL=%u\r\n",
-                         (unsigned)sdram_status, sdram_report.phase,
-                         (unsigned)sdram_report.hal_status);
-    if (sdram_status == BOARD_SDRAM_MEMORY_MISMATCH)
-    {
-      (void)DebugLog_Printf("[FAIL] addr=0x%08lX expected=0x%04X actual=0x%04X\r\n",
-                           (unsigned long)sdram_report.failed_address,
-                           (unsigned)sdram_report.expected, (unsigned)sdram_report.actual);
-      BoardSDRAM_DiagnoseByteAccess(&hsdram1,
-                                    (volatile uint16_t *)BOARD_SDRAM_BASE_ADDRESS,
-                                    BOARD_SDRAM_SIZE_BYTES, &sdram_report);
-    }
-    Error_Handler();
-  }
-  (void)DebugLog_Printf("[PASS] SDRAM %lu bytes tested\r\n",
-                       (unsigned long)sdram_report.tested_bytes);
-  DebugLog_SetStage("remaining-peripheral-init");
+  /* Destructive SDRAM checks belong to the explicitly selected HWTEST app. */
   /* USER CODE END FMC_Init 2 */
 }
 
@@ -923,6 +896,9 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
+#if defined(H863_APP)
+  ProductApp_EmergencyStop();
+#endif
   (void)DebugLog_Printf("[FATAL] stage=%s; startup stopped.\r\n", DebugLog_GetStage());
   __disable_irq();
   while (1)

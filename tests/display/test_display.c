@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "factory_expected.h"
+#if defined(H863_APP)
+static unsigned app_pd13_highs;
+#endif
 
 typedef struct {
   uint16_t registers[256], ids[3], returned;
@@ -340,6 +343,9 @@ HAL_StatusTypeDef HAL_UART_Transmit(UART_HandleTypeDef *uart, const uint8_t *dat
 void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState state)
 {
   bool high = state == GPIO_PIN_SET;
+#if defined(H863_APP)
+  if(port==PMU_EN4_GPIO_Port&&pin==PMU_EN4_Pin&&high)++app_pd13_highs;
+#endif
   ++model.gpio_writes;
   if (port == SPI_NSS_GPIO_Port && pin == SPI_NSS_Pin) WireWrite(&model, SSD2828_SIGNAL_CS, high);
   else if (port == SPI_CLK_GPIO_Port && pin == SPI_CLK_Pin) WireWrite(&model, SSD2828_SIGNAL_CLOCK, high);
@@ -372,6 +378,7 @@ void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState state)
       assert((PMU_EN1_GPIO_Port->ODR & PMU_EN1_Pin) != 0u);
       assert(model.tick - model.power28_tick >= 20u);
     }
+#if !defined(H863_APP)
     if (port == PMU_EN4_GPIO_Port && pin == PMU_EN4_Pin && high) {
       assert(model.packet_count >= 39u && model.packets[model.packet_count - 1u][0] == 0x29u);
       assert(model.registers[0xB7] == 0x034Bu && model.registers[0xC2] == 0u);
@@ -379,6 +386,7 @@ void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState state)
       assert(model.tick - model.last_packet_tick >= 900u);
       assert(model.gpio_inits == 1u && (LCDBL_EN_GPIO_Port->ODR & LCDBL_EN_Pin) != 0u);
     }
+#endif
   }
   if (high) port->ODR |= pin;
   else port->ODR &= ~(uint32_t)pin;
@@ -638,6 +646,8 @@ static void TestPacketsAndVideo(void)
   assert(model.tick == 100u && strcmp(video.phase, "pll-lock") == 0);
   Reset(); bus = Bus(); video.bus = &bus; model.corrupt_reg = 0xB6u;
   assert(SSD2828_VideoConfigure(&video) == SSD2828_REGISTER_MISMATCH && !video.ready);
+  assert(video.register_mismatch && video.failed_register == 0xB6u);
+  assert(video.expected == H863_DISPLAY_VICR6 && video.actual == (H863_DISPLAY_VICR6 ^ 1u));
   puts("PASS exact FIFO lengths/no padding, all packet delay failures, video/readback, bounded PLL/buffer waits");
 }
 
@@ -794,6 +804,43 @@ static void TestPanelSequence(void)
   AssertPanelOff();
   puts("PASS cold FALLING: B6=2008 written once before VEN/backlight, no hot switch");
   puts("PASS 39 panel commands byte-for-byte vs factory, power/reset/delays, high-only PC10, all command failure shutdowns");
+}
+
+static unsigned service_calls;
+static void ServicePanelWait(void)
+{
+  assert(model.cs); /* Services must never interrupt an active SPI transaction. */
+  ++service_calls;
+}
+static void TestAppPanelRecoveryPort(void)
+{
+  SSD2828_ProbeReport probe;
+  BoardSSD2828_DisplayReport panel;
+  Reset(); service_calls = 0u; BoardSSD2828_SetService(ServicePanelWait);
+  assert(BoardSSD2828_Probe(&probe) == SSD2828_OK);
+  uint32_t start = model.tick;
+  assert(BoardSSD2828_StartPanelDark(true, &panel) == SSD2828_OK);
+  assert(model.tick - start == 1840u && service_calls >= 1800u);
+  assert((PMU_EN4_GPIO_Port->ODR & PMU_EN4_Pin) == 0u);
+  assert(BoardSSD2828_CheckVideo(&panel) == SSD2828_OK);
+  unsigned writes = model.writes;
+  model.registers[0xB4] = 399u;
+  assert(BoardSSD2828_CheckVideo(&panel) == SSD2828_REGISTER_MISMATCH);
+  assert(panel.register_mismatch && panel.failed_register == 0xB4u);
+  assert(panel.expected == 400u && panel.actual == 399u && model.writes == writes);
+  model.registers[0xB4] = 400u;
+  assert(BoardSSD2828_SetBacklight(true));
+  assert((PMU_EN4_GPIO_Port->ODR & PMU_EN4_Pin) != 0u);
+  BoardSSD2828_Shutdown(); AssertPanelOff();
+  assert(!BoardSSD2828_SetBacklight(true));
+  assert(BoardSSD2828_Probe(&probe) == SSD2828_OK);
+  model.corrupt_reg = 0xB6u;
+  assert(BoardSSD2828_StartPanelDark(true, &panel) == SSD2828_REGISTER_MISMATCH);
+  assert(panel.register_mismatch && panel.failed_register == 0xB6u);
+  assert(panel.expected == H863_DISPLAY_VICR6 && panel.actual == (H863_DISPLAY_VICR6 ^ 1u));
+  AssertPanelOff();
+  BoardSSD2828_SetService(NULL);
+  puts("PASS APP dark startup, cooperative factory waits, read-only bridge health, exact mismatch evidence, fresh probe after shutdown; HWTEST default preserved");
 }
 
 static uint32_t FrameHash(const uint16_t *pixels)
@@ -1193,6 +1240,34 @@ static void TestBridgeBIST(void)
 
 int main(int argc, char **argv)
 {
+#if defined(H863_APP)
+  /* Run the real board driver with the APP compile branch and GPIO trace.
+     Startup must never write HIGH, including failed first attempts. */
+  Reset();SSD2828_ProbeReport probe;BoardSSD2828_DisplayReport panel;
+  assert(BoardSSD2828_SetBacklight(false));
+  model.ids[1]=0u;
+  assert(BoardSSD2828_Probe(&probe)==SSD2828_ID_MISMATCH);
+  assert(app_pd13_highs==0u);
+  model.ids[1]=0x2828u;
+  assert(BoardSSD2828_Probe(&probe)==SSD2828_OK);
+  assert(BoardSSD2828_StartPanelDark(true,&panel)==SSD2828_OK);
+  assert(app_pd13_highs==0u&&(PMU_EN4_GPIO_Port->ODR&PMU_EN4_Pin)==0u);
+  assert(BoardSSD2828_SetBacklight(true));
+  assert((PMU_EN4_GPIO_Port->ODR&PMU_EN4_Pin)==0u);
+  assert(BoardSSD2828_SetBacklight(false));
+  assert((PMU_EN4_GPIO_Port->ODR&PMU_EN4_Pin)!=0u);
+  assert(BoardSSD2828_SetBacklight(true));
+  assert((PMU_EN4_GPIO_Port->ODR&PMU_EN4_Pin)==0u);
+  BoardSSD2828_Shutdown();
+  assert((PMU_EN4_GPIO_Port->ODR&PMU_EN4_Pin)!=0u);
+  assert(BoardSSD2828_Probe(&probe)==SSD2828_OK);
+  assert(BoardSSD2828_StartPanelDark(true,&panel)==SSD2828_OK);
+  assert((PMU_EN4_GPIO_Port->ODR&PMU_EN4_Pin)!=0u);
+  assert(BoardSSD2828_SetBacklight(true));
+  assert((PMU_EN4_GPIO_Port->ODR&PMU_EN4_Pin)==0u);
+  puts("PASS APP GPIO: PD13 pin101 startup stays LOW, LOW=on/HIGH=sleep, recovery stays dark until committed wake, PC10 never LOW");
+  return 0;
+#endif
   UART_HandleTypeDef uart = {0};
   DebugLog_Init(&uart);
   if (argc == 2 && strcmp(argv[1], "--expect-v004-failure") == 0) {
@@ -1219,6 +1294,7 @@ int main(int argc, char **argv)
   TestPanelEvidenceRecovery();
   TestPacketsAndVideo();
   TestPanelSequence();
+  TestAppPanelRecoveryPort();
   TestScreen();
   TestSameEdgeDoesNotInterruptVideo();
   TestSamplingEdge();

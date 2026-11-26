@@ -2,10 +2,41 @@
 #include "main.h"
 #include "debug_log.h"
 #include "gc9503_panel.h"
+#include "display_config.h"
 
 static uint32_t cycles_per_us;
 static SSD2828_Bus bus;
 static bool bridge_ready, panel_released;
+#if defined(H863_APP)
+/* User verified PD13/pin101 is active LOW. Keep it LOW from GPIO startup
+   through the first committed APP frame. Later sleep/recovery uses HIGH. */
+static bool startup_backlight = true;
+#endif
+static void (*service_hook)(void);
+
+static void BacklightPin(bool on)
+{
+#if defined(H863_APP)
+  HAL_GPIO_WritePin(PMU_EN4_GPIO_Port, PMU_EN4_Pin,
+    (on || startup_backlight) ? GPIO_PIN_RESET : GPIO_PIN_SET);
+#else
+  HAL_GPIO_WritePin(PMU_EN4_GPIO_Port, PMU_EN4_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+#endif
+}
+
+void BoardSSD2828_SetService(void (*service)(void)) { service_hook = service; }
+
+static void WaitMilliseconds(uint32_t ms)
+{
+  if (service_hook == NULL) { HAL_Delay(ms); return; }
+  uint32_t start = HAL_GetTick();
+  /* Elapsed time matters: STM32 HAL_Delay(1) can consume two ticks, and the
+     service itself takes time. Counted 1ms calls would lengthen factory waits. */
+  while ((uint32_t)(HAL_GetTick() - start) < ms) {
+    service_hook(); /* SPI CS is released before all millisecond waits. */
+    if ((uint32_t)(HAL_GetTick() - start) < ms) HAL_Delay(1u);
+  }
+}
 
 static bool DelayMicroseconds(void *context, uint32_t microseconds)
 {
@@ -55,15 +86,15 @@ static void PowerOff(void)
 {
   bridge_ready = false;
   bus.initialized = false;
-  HAL_GPIO_WritePin(PMU_EN4_GPIO_Port, PMU_EN4_Pin, GPIO_PIN_RESET);
+  BacklightPin(false);
   HAL_GPIO_WritePin(SSD2828_LCD_RESET_GPIO_Port, SSD2828_LCD_RESET_Pin, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(LCD_RST_GPIO_Port, LCD_RST_Pin, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(LCD_SHUT_GPIO_Port, LCD_SHUT_Pin, GPIO_PIN_SET); /* High=shutdown. */
-  if (panel_released) HAL_Delay(120u);
+  if (panel_released) WaitMilliseconds(120u);
   panel_released = false;
   HAL_GPIO_WritePin(PMU_EN1_GPIO_Port, PMU_EN1_Pin, GPIO_PIN_RESET);
   HAL_GPIO_WritePin(PMU_EN3_GPIO_Port, PMU_EN3_Pin, GPIO_PIN_RESET);
-  HAL_Delay(1u);
+  WaitMilliseconds(1u);
   HAL_GPIO_WritePin(PMU_EN2_GPIO_Port, PMU_EN2_Pin, GPIO_PIN_RESET);
 }
 
@@ -88,13 +119,13 @@ SSD2828_Status BoardSSD2828_Probe(SSD2828_ProbeReport *report)
   /* Board-validation delay candidates; no power-good measurement is available.
      1V2 LDO input comes from 1V8. VDDIO is supplied by the fixed 3V3 rail. */
   HAL_GPIO_WritePin(PMU_EN2_GPIO_Port, PMU_EN2_Pin, GPIO_PIN_SET);
-  HAL_Delay(10u);
+  WaitMilliseconds(10u);
   HAL_GPIO_WritePin(PMU_EN3_GPIO_Port, PMU_EN3_Pin, GPIO_PIN_SET);
-  HAL_Delay(10u);
+  WaitMilliseconds(10u);
   HAL_GPIO_WritePin(LCD_SHUT_GPIO_Port, LCD_SHUT_Pin, GPIO_PIN_RESET);
-  HAL_Delay(5u);
+  WaitMilliseconds(5u);
   HAL_GPIO_WritePin(SSD2828_LCD_RESET_GPIO_Port, SSD2828_LCD_RESET_Pin, GPIO_PIN_SET);
-  HAL_Delay(10u);
+  WaitMilliseconds(10u);
 
   DebugLog_SetStage("bridge-register-probe");
   status = SSD2828_Probe(&bus, report);
@@ -133,7 +164,7 @@ static SSD2828_Status InitializePanelCommands(SSD2828_Video *video)
 {
   DebugLog_SetStage("panel-power");
   HAL_GPIO_WritePin(PMU_EN1_GPIO_Port, PMU_EN1_Pin, GPIO_PIN_SET);
-  HAL_Delay(20u); /* Both panel rails stable while RESX stays low. */
+  WaitMilliseconds(20u); /* Both panel rails stable while RESX stays low. */
   DebugLog_SetStage("bridge-dsi-configure");
   SSD2828_Status status = SSD2828_VideoConfigure(video);
   if (status == SSD2828_OK) {
@@ -141,20 +172,20 @@ static SSD2828_Status InitializePanelCommands(SSD2828_Video *video)
                          (unsigned)video->last_isr);
     HAL_GPIO_WritePin(LCD_RST_GPIO_Port, LCD_RST_Pin, GPIO_PIN_SET);
     panel_released = true;
-    HAL_Delay(120u);
+    WaitMilliseconds(120u);
     DebugLog_SetStage("gc9503-factory-commands");
     status = GC9503_Initialize(video);
   }
   return status;
 }
 
-SSD2828_Status BoardSSD2828_StartPanel(bool rgb_scan_ready, BoardSSD2828_DisplayReport *report)
+static SSD2828_Status StartPanel(bool rgb_scan_ready, BoardSSD2828_DisplayReport *report, bool illuminate)
 {
   if (report == NULL) return SSD2828_INVALID_ARGUMENT;
   *report = (BoardSSD2828_DisplayReport){.phase = "panel-prerequisites"};
   if (!rgb_scan_ready || !bridge_ready || panel_released ||
       __get_IPSR() != 0u || __get_PRIMASK() != 0u) return SSD2828_INVALID_ARGUMENT;
-  SSD2828_Video video = {.bus = &bus, .delay_ms = HAL_Delay};
+  SSD2828_Video video = {.bus = &bus, .delay_ms = WaitMilliseconds};
   SSD2828_Status status = InitializePanelCommands(&video);
   if (status == SSD2828_OK) {
     report->commands_sent = true;
@@ -164,15 +195,43 @@ SSD2828_Status BoardSSD2828_StartPanel(bool rgb_scan_ready, BoardSSD2828_Display
   report->phase = video.phase;
   report->last_isr = video.last_isr;
   report->last_command = video.last_command;
+  report->register_mismatch = video.register_mismatch;
+  report->failed_register = video.failed_register;
+  report->expected = video.expected;
+  report->actual = video.actual;
   if (status != SSD2828_OK) {
     (void)DebugLog_Printf("[PANEL] FAIL status=%u phase=%s cmd=0x%02X ISR=0x%04X\r\n",
                          (unsigned)status, report->phase, (unsigned)report->last_command,
                          (unsigned)report->last_isr);
+    if (report->register_mismatch)
+      (void)DebugLog_Printf("[PANEL][REGISTER] reg=0x%02X expected=0x%04X actual=0x%04X\r\n",
+                           (unsigned)report->failed_register, (unsigned)report->expected,
+                           (unsigned)report->actual);
     PowerOff();
     return status;
   }
   report->video_enabled = true;
-  HAL_Delay(100u); /* Several complete frames before illumination. */
+  WaitMilliseconds(100u); /* Several complete frames before illumination. */
+  if (illuminate) (void)BoardSSD2828_SetBacklight(true);
+  report->phase = "panel-init-sent";
+  (void)DebugLog_Printf("[PANEL] factory-init SENT RGB565 video=ON backlight=%s; visual check required\r\n",
+                       illuminate ? "ON" : "OFF");
+  return SSD2828_OK;
+}
+
+SSD2828_Status BoardSSD2828_StartPanel(bool scan, BoardSSD2828_DisplayReport *report)
+{ return StartPanel(scan, report, true); }
+
+SSD2828_Status BoardSSD2828_StartPanelDark(bool scan, BoardSSD2828_DisplayReport *report)
+{ return StartPanel(scan, report, false); }
+
+bool BoardSSD2828_SetBacklight(bool on)
+{
+  if (!on) {
+    BacklightPin(false);
+    return true;
+  }
+  if (!bridge_ready || !panel_released) return false;
   /* Schematic 20261113: D3 cathode at LCDBL_EN, anode from radar-controlled Q1.
      Drive ONLY high: a low output would sink Q1/D3 current. T2 has 1k series,
      10k pulldown. PMU_EN4 alone switches backlight; never pull PC10 low. */
@@ -183,9 +242,36 @@ SSD2828_Status BoardSSD2828_StartPanel(bool rgb_scan_ready, BoardSSD2828_Display
   gpio.Pull = GPIO_NOPULL;
   gpio.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(LCDBL_EN_GPIO_Port, &gpio);
-  HAL_GPIO_WritePin(PMU_EN4_GPIO_Port, PMU_EN4_Pin, GPIO_PIN_SET);
-  report->phase = "panel-init-sent";
-  (void)DebugLog_Write("[PANEL] factory-init SENT RGB565 video=ON backlight=ON; visual check required\r\n");
+#if defined(H863_APP)
+  startup_backlight = false;
+#endif
+  BacklightPin(true);
+  return true;
+}
+
+SSD2828_Status BoardSSD2828_CheckVideo(BoardSSD2828_DisplayReport *report)
+{
+  if (report == NULL) return SSD2828_INVALID_ARGUMENT;
+  *report = (BoardSSD2828_DisplayReport){.phase = "video-health"};
+  if (!bridge_ready || !panel_released || __get_IPSR() != 0u || __get_PRIMASK() != 0u)
+    return SSD2828_INVALID_ARGUMENT;
+  static const struct { uint8_t reg; uint16_t expected; } checks[] = {
+    {0xB0u, 0x2828u}, {0xB4u, 400u}, {0xB5u, 960u},
+    {0xB6u, H863_DISPLAY_VICR6}, {0xB7u, 0x034Bu}
+  };
+  for (unsigned i = 0u; i < sizeof checks / sizeof checks[0]; ++i) {
+    uint16_t actual = 0u;
+    SSD2828_Status status = SSD2828_ReadRegister(&bus, checks[i].reg, &actual);
+    if (status != SSD2828_OK) return status;
+    if (actual != checks[i].expected) {
+      report->register_mismatch = true;
+      report->failed_register = checks[i].reg;
+      report->expected = checks[i].expected;
+      report->actual = actual;
+      return SSD2828_REGISTER_MISMATCH;
+    }
+    if (service_hook != NULL) service_hook();
+  }
   return SSD2828_OK;
 }
 

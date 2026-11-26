@@ -19,7 +19,10 @@ assert 'DisplayDE_LogPad("generated")' in override, 'Missing before/after DE evi
 assert 'DisplayDE_LogPad("ssd2828")' in override, 'Missing physical DE verification'
 assert 'hltdc.Init.DEPolarity = LTDC_DEPOLARITY_AL;' in override
 assert 'CLEAR_BIT(hltdc.Instance->GCR, LTDC_GCR_DEPOL);' in override
-assert source.index('MX_LTDC_Init();') < source.index('BoardSSD2828_StartPanel(true,')
+app = firmware / 'Applications/HardwareTest/hwtest_app.c'
+app_source = app.read_text(encoding='utf-8')
+assert 'HWTestApp_Init(MX_LTDC_Init);' in blocks['2']
+assert app_source.index('init_ltdc();') < app_source.index('BoardSSD2828_StartPanel(true,')
 
 device = firmware / 'Drivers/CMSIS/Device/ST/STM32F4xx/Include/stm32f429xx.h'
 hal = firmware / 'Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_ltdc.h'
@@ -55,6 +58,8 @@ static struct { TestLTDC *Instance; struct { uint32_t DEPolarity; } Init; } hltd
 #define CLEAR_BIT(reg, bit) ((reg) &= ~(bit))
 #define __DSB() ((void)0)
 static unsigned scenario, ticks, logs;
+static bool deep=true;
+static bool HWTestApp_DeepStartup(void) { return deep; }
 static char messages[3][512];
 
 static uint32_t HAL_GetTick(void)
@@ -108,6 +113,11 @@ int main(void)
   for (unsigned i=0u;i<sizeof outside/sizeof outside[0];++i)
     assert(DisplayDE_Region(outside[i]) == 0u);
 
+  deep=false;
+  Initialize(0u,0x20002221u); ActualOverride();
+  assert(logs==0u && ticks==0u && LTDC->GCR==0x00002221u && hltdc.Init.DEPolarity==0u);
+  puts("PASS quick-start DE: correction remains active without either 120ms telemetry wait");
+  deep=true;
   Initialize(0u, 0x20002221u);
   ActualOverride();
   assert(logs == 2u && ticks <= 244u);
@@ -144,10 +154,10 @@ int main(void)
 test = output / 'test_ltdc_de.c'
 test.write_text(harness, encoding='utf-8')
 provenance = {str(p.relative_to(firmware)): hashlib.sha256(p.read_bytes()).hexdigest()
-              for p in [main, device, hal, gpio]}
+              for p in [main, app, device, hal, gpio]}
 provenance['scope'] = 'Actual USER blocks and SDK definitions; modeled scan/pad; not physical DE evidence'
 (output / 'provenance.json').write_text(json.dumps(provenance, indent=2) + '\n', encoding='utf-8')
-subprocess.run(['cc', '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+subprocess.run(['cc', '-std=c11', '-DH863_HWTEST=1', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                 '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                 str(test), '-o', str(output / 'test_ltdc_de')], check=True)
 subprocess.run([str(output / 'test_ltdc_de')], check=True)

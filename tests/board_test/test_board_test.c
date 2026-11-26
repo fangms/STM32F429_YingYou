@@ -1,5 +1,7 @@
 #include "board_test.h"
 #include "boot_screen.h"
+#include "hwtest_pages.h"
+#include "ui_text.h"
 #include "debug_log.h"
 #include "main.h"
 #include <assert.h>
@@ -16,6 +18,13 @@ static uint32_t inputs[9], now, hclk, pclk, edges, tone_highs;
 static bool irq_enabled, address_fail;
 static char logs[65536];
 static size_t log_size;
+static HWTestIO io;
+static unsigned stop_calls, flash_calls, lora_calls, flow_calls;
+const HWTestIO *HWTestIO_Get(void) { return &io; }
+void HWTestIO_Stop(void) { ++stop_calls; io.flow_power=false; if(io.lora.state==HWTEST_RUNNING) io.lora.state=HWTEST_STOPPED; }
+void HWTestIO_StartFlash(void) { ++flash_calls; io.flash.result=FLASH_RUNNING; }
+void HWTestIO_StartLoRa(void) { ++lora_calls; io.lora.state=HWTEST_RUNNING; }
+void HWTestIO_ToggleFlow(uint32_t tick) { (void)tick; ++flow_calls; io.flow_power=!io.flow_power; }
 static const unsigned ports[]={6u,6u,6u,4u,4u};
 static const uint16_t pins[]={ON_OFF_KEY_Pin,SET_KEY_Pin,UP_KEY_Pin,DN_KEY_Pin,OK_KEY_Pin};
 
@@ -72,6 +81,7 @@ static void Init(BoardTest *s,uint32_t start)
   hclk=180000000u; pclk=45000000u; now=start;
   test_primask=test_ipsr=edges=tone_highs=0u;
   log_size=0u; logs[0]='\0'; address_fail=false;
+  io=(HWTestIO){0}; stop_calls=flash_calls=lora_calls=flow_calls=0u;
   BoardTest_Init(s,start);
   assert(irq_enabled && TIM7->PSC==89u && TIM7->ARR==249u);
   assert(BoardTest_GetBuzzer().ready && !BoardTest_GetBuzzer().active);
@@ -217,6 +227,41 @@ static void Display(void)
   Save(f0,"key_all_pressed_native.ppm");
   for (unsigned i=0u;i<5u;++i) s.keys[i].presses=UINT32_MAX;
   assert(BoardTest_DrawPage(&s,f0,DISPLAY_NATIVE_FRAME_BYTES,UINT32_MAX));
+  /* Representative software previews; these values are simulated, not board data. */
+  for (unsigned i=0u;i<5u;++i) { s.keys[i].presses=i+1u; s.keys[i].down=false; }
+  s.last_key=4u; s.event[0]='\0';
+  io.ntc[0]=(HWTestNTC){.raw=3716u,.temperature10=250,.valid=true};
+  io.ntc[1]=(HWTestNTC){.raw=3500u,.temperature10=374,.valid=true};
+  for(unsigned page=0u;page<=4u;++page) {
+    s.page=page; s.selection[page]=0u;
+    for(unsigned item=0u;item<HWTestPages_ItemCount(page);++item) {
+      s.selection[page]=item;
+      assert(BoardTest_DrawPage(&s,f0,DISPLAY_NATIVE_FRAME_BYTES,12345u));
+      char name[64]; (void)snprintf(name,sizeof name,"page_%u_item_%u_native.ppm",page,item);
+      Save(f0,name);
+    }
+  }
+  s.page=1u; s.selection[1]=1u;
+  io.flash=(HWFlashInfo){.id={0xEFu,0x40u,0x18u},.result=FLASH_RUNNING,.retention=RET_EMPTY,.phase=FP_PACKAGE_WRITE,.done=524288u,.total=1048576u,.elapsed_ms=27456u,.sr1=1u};
+  assert(BoardTest_DrawPage(&s,f0,DISPLAY_NATIVE_FRAME_BYTES,12345u)); Save(f0,"flash_running_native.ppm");
+  io.flash.result=FLASH_PASS; io.flash.phase=FP_IDLE; io.flash.done=io.flash.total; io.flash.ready=true; io.flash.crc=0x1D75F03Eu;
+  assert(BoardTest_DrawPage(&s,f0,DISPLAY_NATIVE_FRAME_BYTES,12345u)); Save(f0,"flash_pass_native.ppm");
+  io.flash.result=FLASH_NOT_RUN; io.flash.retention=RET_PASS; io.flash.elapsed_ms=0u; io.flash.done=io.flash.total=0u; io.flash.sr1=0u;
+  assert(BoardTest_DrawPage(&s,f0,DISPLAY_NATIVE_FRAME_BYTES,12345u)); Save(f0,"flash_retention_native.ppm");
+  io.flash.result=FLASH_FAIL; io.flash.phase=FP_PACKAGE_READ; io.flash.transport=NOR_IO; io.flash.ready=false; io.flash.retention=RET_FAIL; io.flash.error="串行总线传输失败"; io.flash.bad_address=0xF01FFFu;
+  assert(BoardTest_DrawPage(&s,f0,DISPLAY_NATIVE_FRAME_BYTES,12345u)); Save(f0,"flash_error_native.ppm");
+  s.page=4u; s.selection[4]=1u;
+  io.lora=(HWTestLoRa){.state=HWTEST_PASS,.attempts=20u,.ok=20u,.config={0u,0u,0u,0x62u,0u,23u,3u},.product={1u,2u,3u,4u,5u,6u,7u},.config_valid=true,.product_valid=true};
+  assert(BoardTest_DrawPage(&s,f0,DISPLAY_NATIVE_FRAME_BYTES,12345u)); Save(f0,"u5_example_native.ppm");
+  /* RX preview uses injected binary bytes, never board evidence. */
+  s.page=4u; s.selection[4]=2u;
+  for(unsigned i=0u;i<HWTEST_RX_DISPLAY;++i) io.rx[2].bytes[i]=(uint8_t)(i+32u);
+  io.rx[2].bytes[0]=0u; io.rx[2].bytes[1]=0xFFu;
+  io.rx[2].size=HWTEST_RX_DISPLAY; io.rx[2].updated_tick=12300u; io.uart_rx[2]=48u;
+  assert(BoardTest_DrawPage(&s,f0,DISPLAY_NATIVE_FRAME_BYTES,12345u)); Save(f0,"rx_example_native.ppm");
+  io.rx[2].size=UINT32_MAX; /* Renderer clamps corrupt length too. */
+  assert(BoardTest_DrawPage(&s,f0,DISPLAY_NATIVE_FRAME_BYTES,12345u));
+  s.page=0u; s.selection[0]=0u;
   assert(BootScreen_DrawText(f0,DISPLAY_NATIVE_FRAME_BYTES,950u,395u,"TEST",32u,0xFFFFu,DISPLAY_ROTATION_CW90));
   assert(memory[0]==0x1234u && memory[count+1u]==0x5678u && memory[count+2u]==0xABCDu && memory[2u*count+3u]==0xDEADu);
   /* Timeout fails display without preventing keys and sound. */
@@ -236,9 +281,84 @@ static void Display(void)
   puts("PASS display: CW90 real renderer + guards/previews, double buffer active/pending ownership, invalid arguments, VBlank timeout/address failure, continued key/sound without display");
 }
 
+static void Tap(BoardTest *s,unsigned key,uint32_t *tick)
+{
+  Press(s,key,*tick); Release(s,key,*tick+40u); *tick+=80u;
+}
+
+static void ModelsAndNavigation(void)
+{
+  int32_t temperature=0;
+  assert(HWTest_NTCConvert(3716u,0,&temperature)==0u && temperature>=249 && temperature<=251);
+  int32_t warm;
+  assert(HWTest_NTCConvert(3500u,0,&warm)==0u && warm>temperature);
+  assert(HWTest_NTCConvert(0u,0,&temperature)==1u);
+  assert(HWTest_NTCConvert(4095u,0,&temperature)==2u);
+  assert(HWTest_NTCConvert(65535u,0,&temperature)==3u);
+  uint8_t frame[]={0xC1u,0u,7u,0u,0u,0u,0x62u,0u,23u,3u}, decoded[7];
+  assert(HWTest_LoRaFrame(frame,10u,0u,decoded) && decoded[5]==23u);
+  assert(!HWTest_LoRaFrame(frame,9u,0u,decoded));
+  assert(!HWTest_LoRaFrame(frame,10u,0x80u,decoded));
+  frame[8]=84u; assert(!HWTest_LoRaFrame(frame,10u,0u,decoded));
+  frame[1]=0x80u; memset(frame+3u,0u,7u); assert(!HWTest_LoRaFrame(frame,10u,0x80u,decoded));
+  frame[3]=1u; assert(HWTest_LoRaFrame(frame,10u,0x80u,decoded));
+  assert(!HWTest_LoRaFrame(NULL,10u,0u,decoded));
+  BoardTest s; Init(&s,0u); uint32_t tick=10u;
+  Tap(&s,4u,&tick); assert(s.page==1u && flash_calls==0u);
+  Tap(&s,3u,&tick); Tap(&s,4u,&tick); assert(flash_calls==1u && s.page==1u);
+  Tap(&s,3u,&tick); Tap(&s,4u,&tick); assert(s.patterns && s.pattern==0u);
+  Update(&s,s.pattern_since+4000u); assert(s.pattern==1u);
+  tick=s.pattern_since+10u; Tap(&s,1u,&tick); assert(!s.patterns && s.page==1u);
+  Tap(&s,1u,&tick); assert(s.page==0u);
+  Tap(&s,2u,&tick); Tap(&s,4u,&tick); assert(s.page==4u);
+  Tap(&s,3u,&tick); Tap(&s,4u,&tick); assert(lora_calls==1u && io.lora.state==HWTEST_RUNNING);
+  Tap(&s,0u,&tick); assert(s.page==0u && io.lora.state==HWTEST_STOPPED && !io.flow_power);
+  s.page=3u; s.selection[3]=2u;
+  Tap(&s,4u,&tick); assert(strstr(s.event,"未开放")!=NULL && flow_calls==0u);
+  s.selection[3]=1u; Tap(&s,4u,&tick); assert(flow_calls==1u && io.flow_power);
+  Tap(&s,1u,&tick); assert(!io.flow_power && s.page==0u);
+  s.page=4u; s.selection[4]=1u; unsigned calls=lora_calls;
+  Key(2u,true); Key(4u,true); Update(&s,tick); Update(&s,tick+30u);
+  assert(lora_calls==calls); /* Chords cannot start IO actions. */
+  io.lora.state=HWTEST_RUNNING; io.flow_power=true;
+  Key(0u,true); Update(&s,tick+40u); Update(&s,tick+70u);
+  assert(s.page==0u && io.lora.state==HWTEST_STOPPED && !io.flow_power); /* STOP wins even with UP/OK held. */
+  puts("PASS HWTEST models/navigation: NTC conversion/faults, exact read-only frames, five pages, explicit actions, 4s patterns, SET/POWER stop, locked loads, chord start suppression and stop priority");
+}
+
+static void TextBounds(void)
+{
+  uint16_t *m=calloc(DISPLAY_NATIVE_FRAME_BYTES/2u+2u,sizeof *m); assert(m);
+  uint16_t *f=m+1u; m[0]=0x1234u; m[DISPLAY_NATIVE_FRAME_BYTES/2u+1u]=0x5678u;
+  DisplaySurface d; assert(DisplaySurface_Init(&d,f,DISPLAY_NATIVE_FRAME_BYTES,DISPLAY_ROTATION_CW90));
+  assert(UiText_Width("中文ABC")==76u && UiText_HasGlyph(0x4E2Du));
+  for(unsigned phase=0u;phase<=FP_COMMIT_CHECK;++phase) {
+    const char *name=HWFlash_PhaseName((FlashPhase)phase);
+    assert(UiText_Width(name)+UiText_Width(" 100%")<694u);
+  }
+  for(unsigned retention=0u;retention<=RET_FAIL;++retention)
+    assert(UiText_Width(HWFlash_RetentionName((FlashRetention)retention))+UiText_Width("上电：")<694u);
+  assert(UiText_Width("测试区 E00000~FFFFFF 状态 FF/FF")<694u);
+  assert(UiText_Width("本轮：已停止 耗时 4294967.2s")<694u);
+  assert(UiText_Width("进度 1024/1024KiB CRC FFFFFFFF")<694u);
+  assert(UiText_Width("地址 FFFFFF 预期 FF 实际 FF")<694u);
+
+  assert(!UiText_HasGlyph(0x10FFFFu) && UiText_Width(NULL)==0u);
+  assert(UiText_Draw(&d,0u,0u,19u,"中文",0xFFFFu)==0u);
+  assert(UiText_Draw(&d,0u,0u,20u,"中文",0xFFFFu)==20u);
+  assert(UiText_Draw(&d,950u,395u,UINT32_MAX,"中文",0xFFFFu)==0u);
+  assert(UiText_Draw(&d,940u,395u,UINT32_MAX,"中",0xFFFFu)==20u);
+  assert(UiText_Draw(&d,UINT32_MAX,0u,10u,"A",0xFFFFu)==0u);
+  const char *bad[]={"\xE4","\xE4\xB8","\xF0\x80\x80\x80","\xED\xA0\x80","\xFF","\xF4\x90\x80\x80"};
+  for(unsigned i=0u;i<sizeof bad/sizeof bad[0];++i)
+    assert(UiText_Draw(&d,0u,0u,960u,bad[i],0xFFFFu)>0u);
+  assert(m[0]==0x1234u && m[DISPLAY_NATIVE_FRAME_BYTES/2u+1u]==0x5678u);
+  free(m); puts("PASS UTF-8: Chinese/ASCII widths, whole-glyph clipping, unknown/invalid/truncated Unicode and edge guards");
+}
+
 int main(void)
 {
-  KeysAndSound(); QueueAndWrap(); Display();
+  TextBounds(); KeysAndSound(); QueueAndWrap(); Display(); ModelsAndNavigation();
   puts("PASS board_test (ASan + UBSan); physical buttons, tone and display still require board validation");
   return 0;
 }

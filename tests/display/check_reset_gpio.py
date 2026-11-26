@@ -20,6 +20,7 @@ while depth:
     depth += (source[end] == '{') - (source[end] == '}')
     end += 1
 function = source[match.start():end]
+early = source.split('/* USER CODE BEGIN 1 */',1)[1].split('/* USER CODE END 1 */',1)[0]
 header = sdk.read_text(encoding='utf-8')
 names = ['GPIO_MODE_Pos', 'GPIO_MODE', 'MODE_INPUT', 'MODE_OUTPUT',
          'OUTPUT_TYPE_Pos', 'OUTPUT_TYPE', 'OUTPUT_PP', 'OUTPUT_OD',
@@ -67,6 +68,7 @@ static void CheckResetDrive(void)
 void HAL_GPIO_WritePin(GPIO_TypeDef *port, uint16_t pin, GPIO_PinState value)
 {
   assert((clocks & (1u << (port - ports))) != 0u);
+  if(port==PMU_EN4_GPIO_Port && (pin&PMU_EN4_Pin))assert(value==GPIO_PIN_RESET);
   if (value == GPIO_PIN_SET) port->ODR |= pin;
   else port->ODR &= ~(uint32_t)pin;
   CheckResetDrive();
@@ -91,11 +93,18 @@ void HAL_GPIO_Init(GPIO_TypeDef *port, GPIO_InitTypeDef *gpio)
   CheckResetDrive();
 }
 '''
-harness += '\n' + function + r'''
+harness += '\nstatic void EarlyGPIO(void) {\n'+early+'\n}\n' + function + r'''
 
 int main(void)
 {
   assert(LCD_RST_GPIO_Port == GPIOD && LCD_RST_Pin == GPIO_PIN_6);
+  EarlyGPIO();
+#if defined(H863_APP)
+  assert(clocks==(1u<<3u));
+  assert(((GPIOD->MODER>>26u)&3u)==1u&&(GPIOD->ODR&PMU_EN4_Pin)==0u);
+#else
+  assert(clocks==0u);
+#endif
   for (unsigned boot = 0u; boot < 2u; ++boot) {
     MX_GPIO_Init();
     assert(reset_open_drain_inits == boot + 1u);
@@ -125,8 +134,9 @@ provenance = {str(p.relative_to(firmware)): hashlib.sha256(p.read_bytes()).hexdi
               for p in (main, sdk, firmware / 'Core/Inc/main.h')}
 provenance['scope'] = 'Actual MX_GPIO_Init; SDK mode macros; modeled HAL GPIO, no analog voltage or timing'
 (output / 'provenance.json').write_text(json.dumps(provenance, indent=2) + '\n', encoding='utf-8')
-subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+for kind in ['APP','HWTEST']:
+  subprocess.run(['cc', '-std=c11', '-D'+'H863_'+kind+'=1', '-Wall', '-Wextra', '-Werror',
                 '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                 '-I', str(output), '-I', str(firmware / 'Core/Inc'),
-                str(test), '-o', str(output / 'test_reset_gpio')], check=True)
-subprocess.run([str(output / 'test_reset_gpio')], check=True)
+                str(test), '-o', str(output / ('test_reset_gpio_'+kind))], check=True)
+  subprocess.run([str(output / ('test_reset_gpio_'+kind))], check=True)
